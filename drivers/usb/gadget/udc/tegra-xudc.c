@@ -3900,6 +3900,8 @@ static int tegra_xudc_powerdomain_init(struct tegra_xudc *xudc)
 	return 0;
 }
 
+static int tegra_xudc_deactivate(struct tegra_xudc *xudc);
+
 static int tegra_xudc_probe(struct platform_device *pdev)
 {
 	struct tegra_xudc *xudc;
@@ -3937,11 +3939,6 @@ static int tegra_xudc_probe(struct platform_device *pdev)
 	xudc->irq = platform_get_irq(pdev, 0);
 	if (xudc->irq < 0)
 		return xudc->irq;
-
-	err = devm_request_irq(&pdev->dev, xudc->irq, tegra_xudc_irq, 0,
-			       dev_name(&pdev->dev), xudc);
-	if (err < 0)
-		return err;
 
 	xudc->clks = devm_kzalloc_objs(&pdev->dev, *xudc->clks,
 				       xudc->soc->num_clks);
@@ -4029,6 +4026,11 @@ static int tegra_xudc_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&xudc->port_reset_war_work,
 				tegra_xudc_port_reset_war_work);
 
+	err = devm_request_irq(&pdev->dev, xudc->irq, tegra_xudc_irq,
+			       IRQF_NO_AUTOEN, dev_name(&pdev->dev), xudc);
+	if (err < 0)
+		goto free_eps;
+
 	pm_runtime_enable(&pdev->dev);
 
 	xudc->gadget.ops = &tegra_xudc_gadget_ops;
@@ -4039,7 +4041,7 @@ static int tegra_xudc_probe(struct platform_device *pdev)
 	err = usb_add_gadget_udc(&pdev->dev, &xudc->gadget);
 	if (err) {
 		dev_err(&pdev->dev, "failed to add USB gadget: %d\n", err);
-		goto free_eps;
+		goto disable_runtime_pm;
 	}
 
 	for (i = 0; i < xudc->soc->num_phys; i++) {
@@ -4052,8 +4054,16 @@ static int tegra_xudc_probe(struct platform_device *pdev)
 
 	return 0;
 
-free_eps:
+disable_runtime_pm:
 	pm_runtime_disable(&pdev->dev);
+
+	/* Gadget registration may have resumed XUDC before failing. */
+	if (IS_ENABLED(CONFIG_PM) &&
+	    !pm_runtime_status_suspended(&pdev->dev))
+		tegra_xudc_deactivate(xudc);
+
+	disable_irq(xudc->irq);
+free_eps:
 	tegra_xudc_free_eps(xudc);
 free_event_ring:
 	tegra_xudc_free_event_ring(xudc);
@@ -4110,6 +4120,7 @@ static void tegra_xudc_remove(struct platform_device *pdev)
 	cancel_work_sync(&xudc->usb_role_sw_work);
 
 	usb_del_gadget_udc(&xudc->gadget);
+	disable_irq(xudc->irq);
 
 	tegra_xudc_free_eps(xudc);
 	tegra_xudc_free_event_ring(xudc);
@@ -4134,12 +4145,14 @@ static void tegra_xudc_remove(struct platform_device *pdev)
 	tegra_xusb_padctl_put(xudc->padctl);
 }
 
-static int __maybe_unused tegra_xudc_deactivate(struct tegra_xudc *xudc)
+static int tegra_xudc_deactivate(struct tegra_xudc *xudc)
 {
 	unsigned long flags;
 	u32 val;
 
 	dev_dbg(xudc->dev, "entering %s\n", __func__);
+
+	disable_irq(xudc->irq);
 
 	spin_lock_irqsave(&xudc->lock, flags);
 
@@ -4212,6 +4225,8 @@ static int __maybe_unused tegra_xudc_activate(struct tegra_xudc *xudc)
 	xudc->powergated = false;
 	spin_unlock_irqrestore(&xudc->lock, flags);
 
+	enable_irq(xudc->irq);
+
 	dev_dbg(xudc->dev, "exiting %s\n", __func__);
 	return 0;
 
@@ -4238,7 +4253,8 @@ static int __maybe_unused tegra_xudc_suspend(struct device *dev)
 
 	if (!pm_runtime_status_suspended(dev)) {
 		/* Forcibly disconnect before powergating. */
-		tegra_xudc_device_mode_off(xudc);
+		if (xudc->current_device_mode)
+			tegra_xudc_device_mode_off(xudc);
 		tegra_xudc_deactivate(xudc);
 	}
 
